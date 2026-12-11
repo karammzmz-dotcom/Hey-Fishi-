@@ -1,0 +1,162 @@
+name: unzip and build
+
+# Unzips the SuperTuxKart source (stk-code-*.zip at the repo root, or an
+# already extracted stk-code-1.5/ folder), fetches the assets and native
+# dependencies, and builds the Android APK. The APK is attached as an artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "release, beta or debug"
+        required: false
+        default: "release"
+        type: choice
+        options: [release, beta, debug]
+  push:
+    branches: [main, master]
+    paths:
+      - "stk-code-*.zip"
+      - "stk-code-*/**"
+      - ".github/workflows/unzipandbuild.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    env:
+      STK_MIN_ANDROID_SDK: "21"
+      STK_TARGET_ANDROID_SDK: "35"
+      STK_NDK_VERSION: "28.1.13356709"
+      COMPILE_ARCH: "all"
+      PROJECT_VERSION: "1.5"
+      PROJECT_CODE: "1"
+      BUILD_TYPE: ${{ github.event.inputs.build_type || 'release' }}
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake libtool make pkg-config cmake python3 unzip \
+            imagemagick vorbis-tools pngquant advancecomp libjpeg-progs optipng
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK and NDK components
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-${STK_TARGET_ANDROID_SDK}" \
+            "build-tools;35.0.0" \
+            "cmake;3.22.1" \
+            "ndk;${STK_NDK_VERSION}"
+
+      - name: Unzip source and locate project
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/build"
+          rm -rf "$WORK" && mkdir -p "$WORK"
+
+          ZIP=$(ls stk-code-*.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$ZIP" ]; then
+            echo "Unzipping $ZIP"
+            unzip -q "$ZIP" -d "$WORK"
+          elif [ -d stk-code-1.5 ]; then
+            echo "Using extracted stk-code-1.5 folder"
+            cp -a stk-code-1.5 "$WORK/"
+          else
+            echo "::error::No stk-code-*.zip or stk-code-1.5/ folder found in the repo root"
+            exit 1
+          fi
+
+          MK=$(find "$WORK" -maxdepth 3 -path '*/android/Android.mk' | head -n 1)
+          if [ -z "$MK" ]; then
+            echo "::error::android/Android.mk not found in the unzipped source"
+            exit 1
+          fi
+          SRC=$(dirname "$(dirname "$MK")")
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+          echo "Project source: $SRC"
+
+      - name: Fetch game assets
+        run: |
+          set -euo pipefail
+          # The build expects the assets repo next to the source folder,
+          # i.e. ../../stk-assets as seen from the android/ directory.
+          git clone --depth 1 https://github.com/supertuxkart/stk-assets.git "$WORK/stk-assets"
+
+      - name: Fetch native dependency sources
+        run: |
+          set -euo pipefail
+          TMP="$RUNNER_TEMP/deps"
+          rm -rf "$TMP" && mkdir -p "$TMP" "$SRC/lib"
+          curl -fL --retry 3 -o "$TMP/deps.tar.xz" \
+            "https://github.com/supertuxkart/dependencies/releases/download/preview/dependencies-android-src.tar.xz"
+          tar -xJf "$TMP/deps.tar.xz" -C "$TMP"
+
+          # Put the library folders directly under stk-code-1.5/lib/
+          ENTRIES=$(ls "$TMP" | grep -v '\.tar\.xz$' || true)
+          COUNT=$(echo "$ENTRIES" | grep -c . || true)
+          if [ "$COUNT" -eq 1 ] && [ -d "$TMP/$ENTRIES" ]; then
+            cp -a "$TMP/$ENTRIES/." "$SRC/lib/"
+          else
+            cp -a "$TMP/." "$SRC/lib/"
+            rm -f "$SRC/lib/deps.tar.xz"
+          fi
+          ls "$SRC/lib"
+
+      - name: Build APK
+        run: |
+          set -euo pipefail
+          cd "$SRC/android"
+          chmod +x ./*.sh ./gradlew
+
+          export SDK_PATH="$ANDROID_HOME"
+          export NDK_PATH="$ANDROID_HOME/ndk"
+          ln -sfn "$ANDROID_HOME" android-sdk
+          ln -sfn "$NDK_PATH" android-ndk
+
+          ./generate_assets.sh
+          ./make_deps.sh
+          ./make.sh -j"$(nproc)"
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/apk-out"
+          find "$SRC/android" -name "*.apk" -exec cp {} "$RUNNER_TEMP/apk-out/" \;
+          ls -la "$RUNNER_TEMP/apk-out"
+          if [ -z "$(ls -A "$RUNNER_TEMP/apk-out")" ]; then
+            echo "::error::No APK was produced"
+            exit 1
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: supertuxkart-apk-${{ env.BUILD_TYPE }}
+          path: ${{ runner.temp }}/apk-out/*.apk
+          if-no-files-found: error
+          retention-days: 14
