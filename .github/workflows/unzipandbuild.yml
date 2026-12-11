@@ -1,8 +1,10 @@
 name: unzip and build
 
-# Unzips the SuperTuxKart source (stk-code-*.zip at the repo root, or an
-# already extracted stk-code-1.5/ folder), fetches the assets and native
-# dependencies, and builds the Android APK. The APK is attached as an artifact.
+# Joins the split SuperTuxKart source (stk-code-1.5.zip.part1 + .part2 at the
+# repo root), unzips it, fetches assets and native dependencies, and builds the
+# Android APK. The APK is attached as a downloadable artifact.
+#
+# Also accepts a single stk-code-*.zip or an extracted stk-code-1.5/ folder.
 
 on:
   workflow_dispatch:
@@ -16,6 +18,7 @@ on:
   push:
     branches: [main, master]
     paths:
+      - "stk-code-*.zip.part*"
       - "stk-code-*.zip"
       - "stk-code-*/**"
       - ".github/workflows/unzipandbuild.yml"
@@ -72,22 +75,34 @@ jobs:
             "cmake;3.22.1" \
             "ndk;${STK_NDK_VERSION}"
 
-      - name: Unzip source and locate project
+      - name: Join parts, unzip source and locate project
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/build"
           rm -rf "$WORK" && mkdir -p "$WORK"
 
-          ZIP=$(ls stk-code-*.zip 2>/dev/null | head -n 1 || true)
-          if [ -n "$ZIP" ]; then
-            echo "Unzipping $ZIP"
-            unzip -q "$ZIP" -d "$WORK"
+          PARTS=$(ls stk-code-*.zip.part* 2>/dev/null | sort || true)
+          SINGLE=$(ls stk-code-*.zip 2>/dev/null | head -n 1 || true)
+
+          if [ -n "$PARTS" ]; then
+            echo "Joining parts:"; echo "$PARTS"
+            cat $PARTS > "$RUNNER_TEMP/stk-code-joined.zip"
+            ZIP="$RUNNER_TEMP/stk-code-joined.zip"
+          elif [ -n "$SINGLE" ]; then
+            echo "Using single zip: $SINGLE"
+            ZIP="$SINGLE"
           elif [ -d stk-code-1.5 ]; then
             echo "Using extracted stk-code-1.5 folder"
             cp -a stk-code-1.5 "$WORK/"
+            ZIP=""
           else
-            echo "::error::No stk-code-*.zip or stk-code-1.5/ folder found in the repo root"
+            echo "::error::No stk-code zip parts, zip or stk-code-1.5/ folder found in the repo root"
             exit 1
+          fi
+
+          if [ -n "${ZIP:-}" ]; then
+            unzip -tq "$ZIP" || { echo "::error::Joined zip is corrupt; check that all parts were pushed"; exit 1; }
+            unzip -q "$ZIP" -d "$WORK"
           fi
 
           MK=$(find "$WORK" -maxdepth 3 -path '*/android/Android.mk' | head -n 1)
