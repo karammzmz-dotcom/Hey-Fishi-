@@ -40,11 +40,6 @@ jobs:
       BUILD_TYPE: ${{ github.event.inputs.build_type || 'release' }}
 
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
-          df -h /
-
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -61,19 +56,20 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK and NDK components
         run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses > /dev/null
+          set -euo pipefail
+          # The ubuntu-22.04 runner ships with the Android SDK preinstalled
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          SDKMANAGER=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin | sort -V | tail -n 1)/sdkmanager
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-${STK_TARGET_ANDROID_SDK}" \
             "build-tools;35.0.0" \
             "cmake;3.22.1" \
             "ndk;${STK_NDK_VERSION}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
 
       - name: Join parts, unzip source and locate project
         run: |
