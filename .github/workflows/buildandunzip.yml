@@ -1,12 +1,10 @@
-
-name: Interactive Buddy - Unzip and Build APK
+name: Unzip and Build APK
 
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    paths:
+      - "*.zip"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,203 +12,42 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      # 1. Download repository
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      # 2. Java for Android Gradle
-      - name: Set up Java 17
+      - name: Unzip project
+        run: |
+          ZIP=$(ls *.zip | head -n 1)
+          unzip -o "$ZIP" -d .
+
+      - name: Find Gradle project root
+        id: find
+        run: |
+          ROOT=$(dirname "$(find . -name settings.gradle.kts -not -path '*/build/*' | head -n 1)")
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+          echo "Project root: $ROOT"
+
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
-      # 3. Node.js for Ruffle
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
-          node-version: '22'
+          gradle-version: "8.7"
 
-      # 4. Prepare Android SDK
-      - name: Prepare Android SDK
-        shell: bash
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+      - name: Build debug APK
+        working-directory: ${{ steps.find.outputs.root }}
+        run: gradle assembleDebug --no-daemon
 
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
-            -name sdkmanager -type f 2>/dev/null | head -n 1)
-
-          if [ -n "$SDKMANAGER" ]; then
-            yes | "$SDKMANAGER" --licenses || true
-            "$SDKMANAGER" \
-              "platform-tools" \
-              "platforms;android-35" \
-              "build-tools;35.0.0"
-          fi
-
-      # 5. Extract uploaded ZIP projects
-      - name: Extract project ZIP files
-        shell: bash
-        run: |
-          mkdir -p extracted
-
-          while IFS= read -r -d '' file; do
-            name=$(basename "$file" .zip)
-            echo "Extracting $file"
-            mkdir -p "extracted/$name"
-            unzip -oq "$file" -d "extracted/$name"
-          done < <(
-            find . -type f -iname "*.zip" \
-              -not -path "./.git/*" \
-              -not -path "./extracted/*" \
-              -print0
-          )
-
-      # 6. Locate Android Gradle project
-      - name: Find Android project
-        shell: bash
-        run: |
-          PROJECT_DIR=$(find . -type f \
-            \( -name settings.gradle -o \
-               -name settings.gradle.kts \) \
-            -not -path "./.git/*" \
-            -not -path "./.gradle/*" \
-            -printf '%h\n' | head -n 1)
-
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: No Gradle project found."
-            echo "Repository contents:"
-            find . -maxdepth 5 -type f | head -200
-            exit 1
-          fi
-
-          echo "Android project: $PROJECT_DIR"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-      # 7. Download actual Ruffle runtime
-      - name: Download Ruffle runtime
-        shell: bash
-        run: |
-          set -e
-
-          mkdir -p /tmp/ruffle-package
-          mkdir -p "$PROJECT_DIR/app/src/main/assets/ruffle"
-
-          npm pack @ruffle-rs/ruffle \
-            --pack-destination /tmp
-
-          RUFFLE_TARBALL=$(find /tmp \
-            -maxdepth 1 -name "ruffle-rs-ruffle-*.tgz" \
-            | head -n 1)
-
-          if [ -z "$RUFFLE_TARBALL" ]; then
-            echo "ERROR: Ruffle download failed."
-            exit 1
-          fi
-
-          tar -xzf "$RUFFLE_TARBALL" \
-            -C /tmp/ruffle-package
-
-          RUFFLE_JS=$(find /tmp/ruffle-package \
-            -type f -name "ruffle.js" | head -n 1)
-
-          if [ -z "$RUFFLE_JS" ]; then
-            echo "ERROR: ruffle.js not found in package."
-            find /tmp/ruffle-package -maxdepth 5 -type f
-            exit 1
-          fi
-
-          cp -a "$(dirname "$RUFFLE_JS")"/. \
-            "$PROJECT_DIR/app/src/main/assets/ruffle/"
-
-          echo "Ruffle runtime installed:"
-          ls -lah "$PROJECT_DIR/app/src/main/assets/ruffle/"
-
-      # 8. Make sure the original SWF exists
-      - name: Check Interactive Buddy SWF
-        shell: bash
-        run: |
-          set -e
-
-          ASSETS="$PROJECT_DIR/app/src/main/assets"
-          mkdir -p "$ASSETS"
-
-          if ! find "$ASSETS" -type f -iname "*.swf" \
-            | grep -q .; then
-
-            SWF=$(find . -type f -iname "*.swf" \
-              -not -path "./.git/*" \
-              -not -path "./$PROJECT_DIR/*" \
-              | head -n 1)
-
-            if [ -z "$SWF" ]; then
-              echo "ERROR: Original SWF file not found!"
-              exit 1
-            fi
-
-            cp "$SWF" "$ASSETS/interactive_buddy.swf"
-          fi
-
-          echo "SWF files:"
-          find "$ASSETS" -type f -iname "*.swf"
-
-      # 9. Verify web game files
-      - name: Verify game assets
-        shell: bash
-        run: |
-          set -e
-
-          ASSETS="$PROJECT_DIR/app/src/main/assets"
-
-          if [ ! -s "$ASSETS/ruffle/ruffle.js" ]; then
-            echo "ERROR: Ruffle JavaScript is missing."
-            exit 1
-          fi
-
-          if ! find "$ASSETS" -type f -iname "*.swf" \
-            | grep -q .; then
-            echo "ERROR: No SWF game found in Android assets."
-            exit 1
-          fi
-
-          echo "Game assets verified."
-
-      # 10. Build APK
-      - name: Build Android APK
-        shell: bash
-        run: |
-          cd "$PROJECT_DIR"
-
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-            ./gradlew --no-daemon --stacktrace assembleDebug
-          else
-            gradle --no-daemon --stacktrace assembleDebug
-          fi
-
-      # 11. Collect APK
-      - name: Collect APK
-        shell: bash
-        run: |
-          mkdir -p apk-output
-
-          find "$PROJECT_DIR" -type f -name "*.apk" \
-            -path "*/build/outputs/apk/*" \
-            -exec cp {} apk-output/ \;
-
-          if [ -z "$(ls -A apk-output)" ]; then
-            echo "ERROR: No APK generated."
-            exit 1
-          fi
-
-          ls -lh apk-output/
-
-      # 12. Upload APK
-      - name: Upload Android APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Interactive-Buddy-Android
-          path: apk-output/*.apk
-          if-no-files-found: error
+          name: app-debug
+          path: "**/app/build/outputs/apk/debug/*.apk"
