@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -49,9 +49,11 @@ jobs:
         working-directory: ${{ steps.find.outputs.root }}
         run: gradle assembleDebug --no-daemon
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - name: Create release with APK
+        uses: softprops/action-gh-release@v2
         with:
-          name: app-debug
-          path: "**/app/build/outputs/apk/debug/*.apk"
-          retention-days: 1
+          tag_name: build-${{ github.run_number }}
+          name: Jiggly Fish build ${{ github.run_number }}
+          files: "**/app/build/outputs/apk/debug/*.apk"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
